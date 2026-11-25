@@ -168,11 +168,11 @@ class BluettiSensor(BluettiEntityNameMixin, SensorEntity):
     #     power_state = self._device.get_state("SetCtrlPowerOn")
     #     return power_state and power_state.fn_value == "1"
 
-        # 如果当前是电源开关自己，则不受限制
-        if self._state_obj.fn_code == "SetCtrlPowerOn":
-            return True
-        # 如果设备离线，直接不可用
-        return self._device.online
+        # A measurement is only shown while it is current: neither a connected
+        # transport nor the cloud's online flag makes stale telemetry
+        # available. This also applies to SetCtrlPowerOn as a sensor; the
+        # power switch entity keeps its own availability.
+        return self._device.telemetry_available
 
     async def async_added_to_hass(self):
         self._device.register_callback(self.async_write_ha_state)

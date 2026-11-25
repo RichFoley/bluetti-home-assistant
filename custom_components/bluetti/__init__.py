@@ -15,6 +15,7 @@ from homeassistant.helpers import storage
 from homeassistant.loader import async_get_integration
 
 from .models import BluettiData
+from .freshness import ble_freshness_timeout
 from .oauth import AsyncConfigEntryAuth, AuthTokenRefresh
 from .api.bluetti import APPLICATION_PROFILE
 from .api.product_client import ProductClient
@@ -163,6 +164,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
         device._hass = hass
         device._entry = entry
         device._entry_id = entry.entry_id
+        if device.control_mode == ControlMode.BLE:
+            device.freshness.timeout = ble_freshness_timeout(entry.options.get("ble_setting"))
 
     hass.data[DOMAIN][entry.entry_id].update({
         "bluettiDevices": bluetti_devices,
@@ -205,6 +208,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> 
 
     # remove download file
     bluetti_devices: BluettiData = hass.data[DOMAIN][entry.entry_id]["bluettiDevices"]
+    bluetti_devices.cancel_freshness()
     await bluetti_devices.disconnect_all_ble(hass)
     await bluetti_devices.remove_download_file(hass)
 
@@ -220,6 +224,7 @@ async def async_remove_entry(hass, entry):
 
     # remove download file
     bluetti_devices: BluettiData = hass.data[DOMAIN][entry.entry_id]["bluettiDevices"]
+    bluetti_devices.cancel_freshness()
     await bluetti_devices.remove_download_file(hass)
 
     device_registry = dr.async_get(hass)

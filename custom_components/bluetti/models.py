@@ -13,8 +13,9 @@ from homeassistant.util import Throttle, dt
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from .const import DOMAIN,DOWNDIR_DATA_KEY,AppPath,ControlMode
+from .freshness import CLOUD_FRESHNESS_TIMEOUT, MAX_FUTURE_SKEW, TelemetryFreshness
 from .ble.devices.base_device.fn_const import PROTO_FN_CODE,DEVICE_PROTO_VER
 
 WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
@@ -23,6 +24,51 @@ __LOGGER__ = logging.getLogger(__name__)
 
 manufacturer = "Bluetti"
 proto_file_subdir = "proto"
+
+# Upper bound for one cloud device status request, so a hung request cannot
+# block every later update.
+CLOUD_REQUEST_TIMEOUT = 30
+
+# A realtime push's "timestamp" ("2026-11-14 21:48:41") carries no time zone;
+# the cloud stamps it in China Standard Time (UTC+8, no daylight saving time).
+REALTIME_MESSAGE_TYPE = "DEVICE_REALTIME_STATUS"
+REALTIME_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+REALTIME_TIMESTAMP_TZ = timezone(timedelta(hours=8))
+
+
+def realtime_push_timestamp(message: dict) -> datetime | None:
+    """Return when a realtime push's readings were taken (UTC), or None.
+
+    Only a DEVICE_REALTIME_STATUS push with at least one non-null field and a
+    parseable timestamp is evidence that the unit itself reported recently.
+    Other notifications (settings changes, bindings, ...) are not.
+    """
+    data = message.get("data") if isinstance(message, dict) else None
+    if not isinstance(data, dict):
+        return None
+    body = data.get("message")
+    if not isinstance(body, dict):
+        body = data
+    payload = body.get("payload")
+    if body.get("messageType") != REALTIME_MESSAGE_TYPE or not isinstance(payload, dict):
+        return None
+    if payload.get("allFieldIsNull") is not False:
+        return None
+    value = payload.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        stamped = datetime.strptime(value, REALTIME_TIMESTAMP_FORMAT)
+    except ValueError:
+        return None
+    return stamped.replace(tzinfo=REALTIME_TIMESTAMP_TZ).astimezone(UTC)
+
+
+def _is_zero(value) -> bool:
+    try:
+        return float(value) == 0
+    except (TypeError, ValueError):
+        return False
 
 
 class BluettiData:
@@ -81,7 +127,17 @@ class BluettiData:
 
         device = self.get_device_by_sn(sn)
         if device and device.control_mode != ControlMode.BLE:
+            # This handler runs on the websocket thread; freshness lives on
+            # the event loop.
+            stamped = realtime_push_timestamp(res)
+            if stamped is not None:
+                self.loop.call_soon_threadsafe(device.mark_realtime_push, stamped)
             asyncio.run_coroutine_threadsafe(device.async_update(), self.loop)
+
+    def cancel_freshness(self) -> None:
+        """Cancel every device's telemetry freshness deadline."""
+        for device in self.devices:
+            device.freshness.cancel()
 
     async def asyc_start_down_proto(self,hass):
         for device in self.devices:
@@ -204,6 +260,11 @@ class BluettiDevice:
         self.server_key = server_key
         
         self._unbind_processed = False
+        # Telemetry starts out stale: the states above come from the product
+        # list cached in the config entry, not from a current measurement.
+        self.freshness = TelemetryFreshness(CLOUD_FRESHNESS_TIMEOUT, self._notify_callbacks)
+        # Send time of the last cloud status request whose answer was applied.
+        self._last_applied_request: datetime | None = None
         self._hass = None
         self._entry = None
         self._entry_id = None
@@ -285,9 +346,34 @@ class BluettiDevice:
 
     async def publish_updates(self):
         """Call registered callbacks."""
-        # print(len(self._callbacks))
-        for cb in self._callbacks:
+        self._notify_callbacks()
+
+    def _notify_callbacks(self) -> None:
+        for cb in list(self._callbacks):
             cb()
+
+    @property
+    def telemetry_available(self) -> bool:
+        """Whether the device's measurements are current enough to show.
+
+        BLE: a valid reading arrived within the freshness timeout. The BLE
+        link state alone says nothing about the data (a connected client can
+        stop answering), and short reconnects within the timeout are not
+        treated as an outage; the "Bluetooth Connected" sensor shows the link.
+        Cloud: additionally the cloud must not report the device offline.
+        """
+        if not self.freshness.is_fresh:
+            return False
+        if self.control_mode == ControlMode.BLE:
+            return True
+        return self.online
+
+    def mark_realtime_push(self, stamped: datetime) -> None:
+        """Count a realtime push from the unit as fresh telemetry."""
+        if stamped > dt.utcnow() + MAX_FUTURE_SKEW:
+            __LOGGER__.debug("Ignoring a realtime push stamped in the future for %s", self.sn)
+            return
+        self.freshness.mark_valid(stamped)
 
     @property
     def online(self) -> bool:
@@ -417,6 +503,9 @@ class BluettiDevice:
 
         #process base value
         for proto_fn_code,v in coordinator_data.items():
+            if v is None:
+                # Not read in this poll: keep the last value instead of "None".
+                continue
             oak_fn_code = oak_device.proto_fn_to_oakfn(proto_fn_code)
             state_obj = self.get_state(oak_fn_code)
             if not state_obj:
@@ -460,6 +549,11 @@ class BluettiDevice:
 
         if updated_count >= 0:
             __LOGGER__.debug(f"Updated {updated_count} states for device {self.name} from Bluetooth: {', '.join(updated_fields)}")
+
+        # A failed, timed-out or empty poll yields None or {}: it must not
+        # count as fresh telemetry. Identical values from a successful poll do.
+        if any(v is not None for v in coordinator_data.values()):
+            self.freshness.mark_valid()
         await self.publish_updates()
 
 
@@ -470,9 +564,20 @@ class BluettiDevice:
     async def _async_update(self):
         api_client = self._api_client
 
-        device_status = await api_client.get_device_status(self.device_id)
+        # The answer holds the cloud's state as of about this moment; it can
+        # take a while to arrive, so ordering is judged by the send time.
+        requested_at = dt.utcnow()
+        try:
+            async with asyncio.timeout(CLOUD_REQUEST_TIMEOUT):
+                device_status = await api_client.get_device_status(self.device_id)
+        except TimeoutError:
+            __LOGGER__.warning("BLUETTI cloud status request for %s timed out", self.sn)
+            return
         if hasattr(device_status,'data') == False or device_status.data == None:
             __LOGGER__.info(f'device _async_update response:{device_status}')
+            return
+        if getattr(device_status, 'msgCode', 0) != 0 or len(device_status.data) == 0:
+            __LOGGER__.debug("Cloud status for %s carried no device data", self.sn)
             return
         # print(device_status.data[0])
         data = device_status.data[0]
@@ -489,20 +594,50 @@ class BluettiDevice:
                 await self._handle_unbind()
 
 
+        if self._last_applied_request is not None and requested_at <= self._last_applied_request:
+            __LOGGER__.debug("Ignoring an older cloud status answer for %s", self.sn)
+            return
+        self._last_applied_request = requested_at
+
         self.on_line = data.online
 
-        new_states = data.stateList
+        new_states = data.stateList or []
+        values = {
+            s.get("fnCode"): s.get("fnValue")
+            for s in new_states
+            if isinstance(s, dict) and s.get("fnCode")
+        }
 
-        for s in new_states:
-            state_obj = self.get_state(s["fnCode"])
+        # Around a reconnection the cloud can answer "online" with every
+        # reading at 0 before the unit's real values arrive. That is not a
+        # measurement: keep it out of the states and do not count it as fresh.
+        if self._is_empty_snapshot(values):
+            __LOGGER__.debug("Cloud status for %s is an empty snapshot; ignored", self.sn)
+            await self.publish_updates()
+            return
+
+        for fn_code, fn_value in values.items():
+            state_obj = self.get_state(fn_code)
             if state_obj:
-                state_obj.fn_value = s["fnValue"]
+                state_obj.fn_value = fn_value
+
+        if data.online == '1' and values and not self._unbind_processed:
+            self.freshness.mark_valid()
 
         await self.publish_updates()
+
+    def _is_empty_snapshot(self, values: dict) -> bool:
+        """Whether a status answer has the battery level and every reading at 0."""
+        readings = [
+            v for fn_code, v in values.items()
+            if (state := self.get_state(fn_code)) and state.fn_type == "SENSOR"
+        ]
+        return "SOC" in values and bool(readings) and all(_is_zero(v) for v in readings)
 
     async def _handle_unbind(self):
         """Handle device unbinding: Clean up the device, entity, and configuration, and display the notification."""
         self._unbind_processed = True
+        self.freshness.cancel()
 
         __LOGGER__.info(f"Detected device unbinding: {self.name} ({self.device_id})")
 

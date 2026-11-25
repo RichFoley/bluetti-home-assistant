@@ -1,0 +1,17 @@
+# Test-only dependencies: pip install -r requirements_test.txt && pytest
+pytest-homeassistant-custom-component
+# Integration requirements (manifest.json) and modules it imports
+stomper
+websocket-client
+crcmod
+async_timeout
+# Home Assistant's bluetooth/usb components, imported by the integration
+aiousbwatcher
+bleak
+bleak-retry-connector
+bluetooth-adapters
+bluetooth-auto-recovery
+bluetooth-data-tools
+dbus-fast
+habluetooth
+serialx
