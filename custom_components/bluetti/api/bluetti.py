@@ -123,6 +123,15 @@ class Bluetti(Generic[T]):
 
             if response.content_type.lower().startswith("application/json"):
                 data = await response.json()  # read response body to JSON
+                if isinstance(data, dict) and data.get("msgCode") != 0:
+                    # Only the code and the cloud's error text: no request
+                    # parameters, headers or payload.
+                    self.logger.warning(
+                        "BLUETTI cloud answered %s with msgCode %s: %s",
+                        path,
+                        data.get("msgCode"),
+                        data.get("message") or data.get("msg") or "(no message)",
+                    )
                 unify_response = TypeAdapter(UnifyResponse[responseType]).validate_python(data)
                 # self.logger.debug("<====== Server response body: %s", dumps(data, indent=4, ensure_ascii=False))
                 # print(repr(unify_response))

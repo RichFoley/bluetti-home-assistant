@@ -105,6 +105,13 @@ class BluettiData:
             return
         decrypt_info_resp = await device._api_client.get_decrypt_info(device.sn)
         decrypt_info = decrypt_info_resp.data
+        if decrypt_info is None or not decrypt_info.protoBufFileUrl:
+            __LOGGER__.warning(
+                "No BLE proto file in the cloud's answer for device ...%s (msgCode %s); "
+                "BLE readings need it. Reload the integration to try again.",
+                device.sn[-4:], decrypt_info_resp.msgCode,
+            )
+            return
         device.proto_file_url = APPLICATION_PROFILE.config["server"]["gateway"] + AppPath.DECODE_CENTER_API +'/'+ decrypt_info.protoBufFileUrl
         device.local_down_path = await device._api_client.async_download_and_save_file(device.proto_file_url,save_dir,device.sn+'.bin')
 

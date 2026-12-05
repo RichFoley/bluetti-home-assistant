@@ -9,6 +9,7 @@ import asyncio
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_entry_oauth2_flow, device_registry as dr, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers import storage
@@ -102,6 +103,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
         if device.control_mode == ControlMode.BLE and device.server_key == None or device.server_key == '':
             decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
             decrypt_info = decrypt_info_resp.data
+            if decrypt_info is None:
+                # Home Assistant retries the setup later with back-off.
+                raise ConfigEntryNotReady(
+                    f"No BLE key in the cloud's answer for device ...{device.sn[-4:]} "
+                    f"(msgCode {decrypt_info_resp.msgCode})"
+                )
             device.server_key = decrypt_info.encryptKey
             is_update_entry = True
     if is_update_entry:

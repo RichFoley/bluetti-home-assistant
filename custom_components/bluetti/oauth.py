@@ -27,6 +27,7 @@ import voluptuous as vol
 
 from.ble.utils.device_builder import is_device_support
 from .api.product_client import ProductClient
+from .application_exception import ApplicationRuntimeException
 from .const import DOMAIN, INTEGRATION_NAME,EVENT_TOKEN_EXPIRED,NOTIFY_ID_TOKEN_EXPIRED,AppPath,ControlMode
 
 __LOGGER__ = logging.getLogger(__name__)
@@ -174,12 +175,23 @@ class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, doma
                     for product in selected_products:
                         decrypt_info_resp = await self._product_client.get_decrypt_info(product.sn)
                         decrypt_info = decrypt_info_resp.data
+                        if decrypt_info is None:
+                            raise ValueError(
+                                f"no BLE key in the cloud's answer for device ...{product.sn[-4:]} "
+                                f"(msgCode {decrypt_info_resp.msgCode})"
+                            )
                         product.server_key = decrypt_info.encryptKey
                         product.proto_file_url = APPLICATION_PROFILE.config["server"]["gateway"] + AppPath.DECODE_CENTER_API +'/'+ decrypt_info.protoBufFileUrl
                         # all device have ble model,but the integration may don't support, so check the device is supported by the cur ble lib version,
                         if not await is_device_support(self.hass,product.model):
                             unsupported_sn.append(product.sn)
-                except Exception as e:
+                except (Exception, ApplicationRuntimeException) as e:
+                    # ApplicationRuntimeException (an HTTP error) derives
+                    # from BaseException, so `except Exception` missed it.
+                    __LOGGER__.warning(
+                        "Could not get the BLE key: %s: %s (msgCode %s)",
+                        type(e).__name__, e, getattr(e, "msgCode", "-"),
+                    )
                     errorDesc = f"Get Ble Key Error,Please try again later."
 
                 if unsupported_sn:
